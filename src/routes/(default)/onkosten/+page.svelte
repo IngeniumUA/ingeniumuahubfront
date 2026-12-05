@@ -52,7 +52,6 @@
 	let busyLabel = $state('');
 	let createdNota = $state.raw<OnkostenNotaWideI | null>(null);
 	let pendingUploads = $state<number[]>([]); // indexen van bonnen die nog niet geüpload zijn
-	let done = $state(false);
 
 	/** bv. O0012_Onkostennota_Jan_Janssens */
 	const createdIdentifier = $derived(createdNota ? notaIdentifier(createdNota) : '');
@@ -187,7 +186,6 @@
 		receipts = [];
 		createdNota = null;
 		pendingUploads = [];
-		done = false;
 		datum = todayLocalISO();
 		rows = [];
 		for (let i = 0; i < 3; i++) addExpenseRow();
@@ -208,11 +206,11 @@
 		return null;
 	}
 
-	// --- 5. INDIENEN: eerst de gegevens, dan de bonnen, dan de PDF ---
-	async function submitAndDownloadPDF() {
+	// --- 5. INDIENEN: eerst de gegevens, dan de bonnen ---
+	// Opnieuw aanroepen na het aanmaken uploadt enkel de mislukte bonnen.
+	async function submitNota() {
 		if (busy) return;
 
-		// Na het aanmaken ligt de nota vast; dan enkel nog uploads en PDF.
 		const input = createdNota ? null : buildNota();
 		const problem = input && validate(input);
 		if (problem) {
@@ -222,38 +220,41 @@
 
 		busy = true;
 		try {
-			// Eerst de template: zonder template maken we ook geen nota aan.
-			busyLabel = 'Template laden…';
-			await getTemplateBytes();
-
 			// 1. De gegevens. Pas hierna bestaat het volgnummer.
 			if (input) {
 				busyLabel = 'Onkostennota aanmaken…';
 				createdNota = await CoreOnkostenNotaAPI.postOnkostennota(null, input, true);
 				pendingUploads = receipts.map((_, i) => i);
 			}
-			const nota = createdNota!;
 
 			// 2. Alle bonnen, onder dat volgnummer.
 			if (pendingUploads.length) {
 				busyLabel = 'Bonnen uploaden…';
-				pendingUploads = await uploadReceipts(nota.volgnummer, pendingUploads);
+				pendingUploads = await uploadReceipts(createdNota!.volgnummer, pendingUploads);
+				if (pendingUploads.length) {
+					alert(`${pendingUploads.length} bon(nen) konden niet geüpload worden. Probeer het opnieuw.`);
+				}
 			}
+		} catch (err) {
+			console.error(err);
+			alert(describeError(err));
+		} finally {
+			busy = false;
+			busyLabel = '';
+		}
+	}
 
-			// 3. De PDF, van de nota zoals de backend ze bewaard heeft.
-			busyLabel = 'PDF genereren…';
+	// --- 6. PDF: enkel op vraag, van de nota zoals de backend ze bewaard heeft ---
+	async function downloadNotaPdf() {
+		if (busy || !createdNota) return;
+		busy = true;
+		busyLabel = 'PDF genereren…';
+		try {
 			const bytes = await buildOnkostenPdf(
-				nota,
+				createdNota,
 				receipts.map((r) => r.blob)
 			);
-			downloadPdf(bytes, `${notaIdentifier(nota)}.pdf`);
-			done = true;
-
-			if (pendingUploads.length) {
-				alert(
-					`${pendingUploads.length} bon(nen) konden niet geüpload worden. De PDF bevat ze wel. Klik op de knop om het opnieuw te proberen.`
-				);
-			}
+			downloadPdf(bytes, `${notaIdentifier(createdNota)}.pdf`);
 		} catch (err) {
 			console.error(err);
 			alert(describeError(err));
@@ -391,7 +392,7 @@
 		{#if createdNota}
 			<div class="template-status-bar" class:ok={!pendingUploads.length} class:error={pendingUploads.length}>
 				<span>
-					Onkostennota {createdIdentifier} is aangemaakt{pendingUploads.length
+					Onkostennota {createdIdentifier} is ingediend{pendingUploads.length
 					? `, maar ${pendingUploads.length} bon(nen) zijn nog niet geüpload`
 					: ''}.
 				</span>
@@ -404,20 +405,19 @@
 				<button type="button" class="btn btn-outline btn-large" disabled={busy} onclick={resetForm}>
 					Nieuwe onkostennota
 				</button>
-			{/if}
-			<button type="button" class="btn btn-primary btn-large" disabled={busy} onclick={submitAndDownloadPDF}>
-				{#if busy}
-					{busyLabel || 'Bezig…'}
-				{:else if pendingUploads.length}
-					Bonnen opnieuw uploaden &amp; PDF downloaden
-				{:else if done}
-					PDF opnieuw downloaden
-				{:else if createdNota}
-					Opnieuw proberen
-				{:else}
-					Onkostennota Indienen &amp; Originele PDF Downloaden
+				{#if pendingUploads.length}
+					<button type="button" class="btn btn-outline btn-large" disabled={busy} onclick={submitNota}>
+						Bonnen opnieuw uploaden
+					</button>
 				{/if}
-			</button>
+				<button type="button" class="btn btn-primary btn-large" disabled={busy} onclick={downloadNotaPdf}>
+					{busy ? busyLabel : 'PDF downloaden'}
+				</button>
+			{:else}
+				<button type="button" class="btn btn-primary btn-large" disabled={busy} onclick={submitNota}>
+					{busy ? busyLabel : 'Onkostennota indienen'}
+				</button>
+			{/if}
 		</div>
 	</main>
 </div>
@@ -741,6 +741,7 @@
     /* --- ACTIEKNOPPEN --- */
     .actions {
         display: flex;
+        flex-wrap: wrap;
         justify-content: flex-end;
         gap: 1rem;
         margin-bottom: 4rem;
