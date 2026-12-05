@@ -1,13 +1,6 @@
-﻿// ---------------------------------------------------------------------------------------------
-// Standalone onkostennota helpers + PDF builder.
-// Suggested location: src/lib/utils/onkosten/onkostenPdf.ts
-//
-// The PDF builder takes ONE plain data object (OnkostenPdfData) containing everything that can be
-// printed on the PDF, plus the binary media. It knows nothing about components or API models.
-// Use notaToPdfData() to convert an OnkostenNotaWideI into that object.
-// ---------------------------------------------------------------------------------------------
-import { PDFDocument, PDFName, PDFArray, PDFDict, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
-import type { OnkostenNotaWideI } from '$lib/models/onkosten/onkostennota';
+﻿// Shared onkostennota helpers: identifiers, formatting, kost rows, media and boekhoudposten.
+// The PDF builder lives in onkosten-pdf.ts.
+import type { KostenI, OnkostenNotaWideI } from '$lib/models/onkosten/onkostennota';
 
 // ---- Identifier / formatting helpers --------------------------------------------------------
 export function nameSlug(s: string): string {
@@ -51,11 +44,12 @@ export function formatIban(iban: string): string {
 
 export const formatEuro = (n: number) => `€ ${n.toFixed(2).replace('.', ',')}`;
 
-/** '2026-10-01T00:00:00' -> '01/10/2026' */
-export const isoToBE = (iso: string) => {
+/** '2026-10-01T00:00:00' -> '01/10/2026'; empty when there is no date. */
+export function isoToBE(iso: string | null | undefined): string {
+	if (!iso) return '';
 	const [yyyy, mm, dd] = iso.slice(0, 10).split('-');
 	return `${dd}/${mm}/${yyyy}`;
-};
+}
 
 // ---- Boekhoudposten -------------------------------------------------------------------------
 // Keep in sync with the backend BoekhoudpostEnum (int enum: unknown codes are rejected).
@@ -81,241 +75,106 @@ export const BOEKHOUDPOSTEN: ReadonlyArray<{ code: number; label: string }> = [
 	{ code: 615000, label: 'Vervoersonkosten (leden km-vergoeding, bus, trein, tram)' }
 ];
 
-// ---- PDF data model -------------------------------------------------------------------------
-export const TEMPLATE_URL =
-	'https://ingeniumuapublic.blob.core.windows.net/ingeniumuaimages/onkostennota/IngeniumUA-VZW_Template_2026-2027.pdf';
-
-/** The template table has room for this many rows. */
-export const MAX_TABLE_ROWS = 15;
-export const RECEIPTS_PER_PAGE = 4;
+/** Euro per km, as printed on the PDF and shown on the submit page. */
 export const DEFAULT_KM_VERGOEDING = '0.44';
 
-export interface OnkostenPdfRow {
-	/** Accounting code; null / 0 prints nothing in the "Boekhoudpost" column. */
-	boekhoudpost: number | null;
-	description: string;
-	price: number;
+/** onkostenIdentifier() for a nota. */
+export function notaIdentifier(nota: OnkostenNotaWideI): string {
+	const { given_name, family_name } = nota.billing_information;
+	return onkostenIdentifier(nota.volgnummer, given_name, family_name);
 }
 
-/** Everything that can be printed on the PDF. */
-export interface OnkostenPdfData {
-	volgnummer: number;
-	givenName: string;
-	familyName: string;
-	email: string;
-	iban: string;
-	/** ISO date: "Datum gemaakte kosten" */
-	datumGemaakteKosten: string;
-	/** Printed as-is next to "km-vergoeding". */
-	kmVergoeding?: string;
-	rows: OnkostenPdfRow[];
-	/** ISO date: "Onkosten voldaan op"; null leaves it blank. */
-	voldaanOp: string | null;
+export function describeError(err: unknown): string {
+	if (typeof err === 'string' && err) return err;
+	if (err instanceof Error && err.message) return err.message;
+	return 'Er ging iets mis. Probeer het opnieuw.';
 }
 
-export interface OnkostenPdfMedia {
-	receipts: Blob[];
-	signature: Blob | null;
-}
+// ---- Kost rows in an edit form --------------------------------------------------------------
+/** A KostenI being edited: id is null until saved, the price may still be empty. */
+export type KostenRow = Pick<KostenI, 'description' | 'boekhoudpost'> & {
+	key: number;
+	id: number | null;
+	price_eu: number | null;
+};
 
-/** Converts the API model to the plain data the PDF needs. */
-export function notaToPdfData(nota: OnkostenNotaWideI): OnkostenPdfData {
+let rowKey = 0;
+
+export function newRow(): KostenRow {
 	return {
-		volgnummer: nota.volgnummer,
-		givenName: nota.billing_information.given_name,
-		familyName: nota.billing_information.family_name,
-		email: nota.user_email,
-		iban: nota.billing_information.iban,
-		datumGemaakteKosten: nota.datum_gemaakte_kosten,
-		rows: (nota.kosten ?? []).map((k) => ({
-			boekhoudpost: k.boekhoudpost ?? null,
-			description: k.description ?? '',
-			price: Number(k.price_eu) // Decimal: the backend may send a string
-		})),
-		voldaanOp: nota.datum_onkosten_voldaan ?? null
+		key: rowKey++,
+		id: null,
+		description: '',
+		price_eu: null,
+		boekhoudpost: GEEN_BOEKHOUDPOST
 	};
 }
 
-// ---- Calibrated coordinates -----------------------------------------------------------------
-const PDF_COORDS = {
-	volgnummer: { x: 525, y: 746 }, // after the pre-printed "Volgnummer: 0"
-	voornaam: { x: 140, y: 672 },
-	achternaam: { x: 140, y: 657 },
-	email: { x: 140, y: 642 },
-	iban: { x: 140, y: 627 },
-	datum: { x: 105, y: 599 },
-	kmVergoeding: { x: 205, y: 584 },
-	tableStartY: 512,
-	tableRowStep: 16.0,
-	colPostX: 60,
-	colDescX: 122,
-	colPriceX: 518,
-	totalY: 264,
-	voldaanOp: { x: 145, y: 175 },
-	signature: { x: 80, y: 100, w: 165, h: 60 }
-};
-
-// Receipts (max. 4 per page)
-const GRID_BOXES = [
-	{ x: 45, y: 430, w: 235, h: 350 },
-	{ x: 315, y: 430, w: 235, h: 350 },
-	{ x: 45, y: 50, w: 235, h: 350 },
-	{ x: 315, y: 50, w: 235, h: 350 }
-];
-
-// ---- Template -------------------------------------------------------------------------------
-let templatePdfBytes: ArrayBuffer | null = null;
-
-/** The template, fetched once. Throws when it cannot be loaded. */
-export async function getTemplateBytes(): Promise<ArrayBuffer> {
-	if (!templatePdfBytes) {
-		const res = await fetch(TEMPLATE_URL);
-		if (!res.ok) throw new Error(`De PDF-template kon niet geladen worden (HTTP ${res.status}).`);
-		templatePdfBytes = await res.arrayBuffer();
-	}
-	return templatePdfBytes;
+export function toRows(nota: OnkostenNotaWideI): KostenRow[] {
+	return (nota.kosten ?? []).map((k) => ({
+		key: rowKey++,
+		id: k.id,
+		description: k.description ?? '',
+		price_eu: Number(k.price_eu), // Decimal: may arrive as a string
+		boekhoudpost: k.boekhoudpost ?? GEEN_BOEKHOUDPOST
+	}));
 }
 
-// Removes all form widgets (the blue boxes) and the AcroForm dictionary without pdf-lib's
-// form.removeField() (which can leave dangling references).
-function stripFormFields(pdfDoc: PDFDocument) {
-	const widget = PDFName.of('Widget');
-	for (const page of pdfDoc.getPages()) {
-		const annots = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
-		if (!annots) continue;
-		for (let i = annots.size() - 1; i >= 0; i--) {
-			const annot = annots.lookupMaybe(i, PDFDict);
-			if (annot && annot.get(PDFName.of('Subtype')) === widget) annots.remove(i);
-		}
-	}
-	pdfDoc.catalog.delete(PDFName.of('AcroForm'));
+/** The `kosten` of a PUT. New rows are sent without an id. */
+export function rowsToKosten(rows: KostenRow[], volgnummer: number): KostenI[] {
+	return rows.map((r) => ({
+		...(r.id !== null ? { id: r.id } : {}),
+		onkostennota_volgnummer: volgnummer,
+		description: r.description.trim(),
+		price_eu: Number((r.price_eu ?? 0).toFixed(2)),
+		boekhoudpost: r.boekhoudpost
+	})) as KostenI[]; // cast: KostenI requires an id, new rows have none
 }
 
-// Helvetica (WinAnsi) throws on characters it cannot encode (emoji, ...): replace them.
-function safeText(font: PDFFont, text: string): string {
-	return Array.from(text.replace(/\s+/g, ' '))
-		.map((ch) => {
-			try {
-				font.encodeText(ch);
-				return ch;
-			} catch {
-				return '?';
-			}
-		})
-		.join('');
+export function totalOf(rows: ReadonlyArray<{ price_eu: number | null }>): number {
+	return rows.reduce((sum, r) => sum + (r.price_eu ?? 0), 0);
 }
 
-async function embedImage(pdfDoc: PDFDocument, blob: Blob) {
-	const bytes = new Uint8Array(await blob.arrayBuffer());
-	const isPng = bytes[0] === 0x89 && bytes[1] === 0x50; // sniff: content-type is not relied on
-	return isPng ? pdfDoc.embedPng(bytes) : pdfDoc.embedJpg(bytes);
-}
-
-// ---- The builder ----------------------------------------------------------------------------
-/**
- * Builds the filled-in PDF from plain data + media.
- * `templateBytes` defaults to the (cached) official template.
- */
-export async function generateOnkostenPdf(
-	data: OnkostenPdfData,
-	media: OnkostenPdfMedia,
-	templateBytes?: ArrayBuffer
-): Promise<Uint8Array> {
-	const pdfDoc = await PDFDocument.load(templateBytes ?? (await getTemplateBytes()));
-	const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
-	const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-
-	stripFormFields(pdfDoc);
-
-	const page1 = pdfDoc.getPages()[0];
-	const color = rgb(0, 0, 0);
-	const fontSize = 10;
-	const text = (value: string, x: number, y: number, size = fontSize, font = fontRegular) =>
-		page1.drawText(safeText(font, value), { x, y, size, font, color });
-
-	text(
-		pdfVolgnummer(data.volgnummer),
-		PDF_COORDS.volgnummer.x,
-		PDF_COORDS.volgnummer.y,
-		12,
-		fontBold
-	);
-	text(data.givenName, PDF_COORDS.voornaam.x, PDF_COORDS.voornaam.y);
-	text(data.familyName, PDF_COORDS.achternaam.x, PDF_COORDS.achternaam.y);
-	text(data.email, PDF_COORDS.email.x, PDF_COORDS.email.y);
-	text(formatIban(data.iban), PDF_COORDS.iban.x, PDF_COORDS.iban.y);
-	text(isoToBE(data.datumGemaakteKosten), PDF_COORDS.datum.x, PDF_COORDS.datum.y);
-	text(
-		data.kmVergoeding ?? DEFAULT_KM_VERGOEDING,
-		PDF_COORDS.kmVergoeding.x,
-		PDF_COORDS.kmVergoeding.y
-	);
-
-	data.rows.slice(0, MAX_TABLE_ROWS).forEach((row, index) => {
-		const yPos = PDF_COORDS.tableStartY - index * PDF_COORDS.tableRowStep;
-		if (row.boekhoudpost && row.boekhoudpost !== GEEN_BOEKHOUDPOST) {
-			text(String(row.boekhoudpost), PDF_COORDS.colPostX, yPos, 9.5);
-		}
-		text(row.description ?? '', PDF_COORDS.colDescX, yPos, 9.5);
-		text(formatEuro(row.price), PDF_COORDS.colPriceX, yPos, 9.5);
+export function validateRows(rows: KostenRow[]): string[] {
+	const out: string[] = [];
+	if (rows.length === 0) out.push('Er is minstens één aankoop nodig.');
+	rows.forEach((r, i) => {
+		if (!r.description.trim()) out.push(`Aankoop ${i + 1}: beschrijving ontbreekt.`);
+		if (r.price_eu === null || !(r.price_eu > 0))
+			out.push(`Aankoop ${i + 1}: prijs moet groter dan 0 zijn.`);
 	});
-
-	const total = data.rows.reduce((sum, r) => sum + r.price, 0);
-	text(formatEuro(total), PDF_COORDS.colPriceX, PDF_COORDS.totalY, 10, fontBold);
-
-	if (data.voldaanOp) {
-		text(isoToBE(data.voldaanOp), PDF_COORDS.voldaanOp.x, PDF_COORDS.voldaanOp.y, 9.5);
-	}
-
-	if (media.signature) {
-		const sig = await embedImage(pdfDoc, media.signature);
-		const dims = sig.scaleToFit(PDF_COORDS.signature.w, PDF_COORDS.signature.h);
-		page1.drawImage(sig, {
-			x: PDF_COORDS.signature.x,
-			y: PDF_COORDS.signature.y,
-			width: dims.width,
-			height: dims.height
-		});
-	}
-
-	for (let i = 0; i < media.receipts.length; i++) {
-		const pageIndex = Math.floor(i / RECEIPTS_PER_PAGE) + 1;
-		const targetPage =
-			pageIndex < pdfDoc.getPageCount()
-				? pdfDoc.getPage(pageIndex)
-				: pdfDoc.addPage([595.28, 841.89]);
-		const slot = GRID_BOXES[i % RECEIPTS_PER_PAGE];
-		const image = await embedImage(pdfDoc, media.receipts[i]);
-		const dims = image.scaleToFit(slot.w, slot.h);
-
-		targetPage.drawImage(image, {
-			x: slot.x + (slot.w - dims.width) / 2,
-			y: slot.y + (slot.h - dims.height) / 2,
-			width: dims.width,
-			height: dims.height
-		});
-	}
-
-	return pdfDoc.save({ updateFieldAppearances: false });
+	return out;
 }
 
-/** Backwards compatible wrapper: same signature the admin modal already uses. */
-export function buildOnkostenPdf(
-	nota: OnkostenNotaWideI,
-	templateBytes: ArrayBuffer,
-	media: OnkostenPdfMedia
-): Promise<Uint8Array> {
-	return generateOnkostenPdf(notaToPdfData(nota), media, templateBytes);
+// ---- Media ----------------------------------------------------------------------------------
+/** media_url_list entries may be plain filenames or objects with a `name`. */
+export function mediaName(entry: unknown): string {
+	return typeof entry === 'string' ? entry : String((entry as { name: string }).name);
 }
 
-export function downloadPdf(pdfBytes: Uint8Array, fileName: string) {
-	const blob = new Blob([pdfBytes as BlobPart], { type: 'application/pdf' });
-	const url = URL.createObjectURL(blob);
-	const link = document.createElement('a');
-	link.href = url;
-	link.download = fileName;
-	document.body.appendChild(link);
-	link.click();
-	document.body.removeChild(link);
-	URL.revokeObjectURL(url);
+/** Converts any image the browser can read to a JPEG on white, which the PDF builder accepts. */
+export async function imageToJpeg(file: Blob): Promise<Blob> {
+	const source = URL.createObjectURL(file);
+	try {
+		const img = new Image();
+		img.src = source;
+		await img.decode();
+
+		const canvas = document.createElement('canvas');
+		canvas.width = img.width;
+		canvas.height = img.height;
+		const ctx = canvas.getContext('2d');
+		if (!ctx) throw new Error('Canvas wordt niet ondersteund.');
+		ctx.fillStyle = '#FFFFFF';
+		ctx.fillRect(0, 0, canvas.width, canvas.height);
+		ctx.drawImage(img, 0, 0);
+
+		const blob = await new Promise<Blob | null>((resolve) =>
+			canvas.toBlob(resolve, 'image/jpeg', 0.9)
+		);
+		if (!blob) throw new Error('De afbeelding kon niet omgezet worden.');
+		return blob;
+	} finally {
+		URL.revokeObjectURL(source);
+	}
 }

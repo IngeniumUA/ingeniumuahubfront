@@ -1,109 +1,71 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { PDFDocument, PDFName, PDFArray, PDFDict, StandardFonts, rgb } from 'pdf-lib';
-	import { CoreOnkostenNotaAPI } from '$lib/core_api/onkostennota_api.ts';
+	import { CoreOnkostenNotaAPI } from '$lib/core_api/onkostennota_api';
 	import Header from '$lib/components/layout/header.svelte';
-	import { nameSlug, onkostenIdentifier } from '$lib/utilities/style-utilities.ts';
-	import type { OnkostenNotaWideInI } from '$lib/models/onkosten/onkostennota.ts';
+	import {
+		buildOnkostenPdf,
+		downloadPdf,
+		getTemplateBytes,
+		MAX_TABLE_ROWS,
+		RECEIPTS_PER_PAGE
+	} from '$lib/utilities/onkosten-pdf';
+	import {
+		describeError,
+		formatEuro,
+		imageToJpeg,
+		nameSlug,
+		notaIdentifier,
+		totalOf,
+		DEFAULT_KM_VERGOEDING
+	} from '$lib/utilities/onkosten-utils';
+	import type {
+		BillingInformation,
+		KostenInI,
+		OnkostenNotaWideI,
+		OnkostenNotaWideInI
+	} from '$lib/models/onkosten/onkostennota';
 	import { auth } from '$lib/states/auth.svelte';
 
-	// --- Types ---
-	interface ExpenseRow {
-		id: number;
-		desc: string;
-		price: string;
-	}
+	// --- Formulierstatus (enkel wat niet in de modellen zit) ---
+	/** Een KostenInI in opbouw: de prijs mag nog leeg zijn. */
+	type Row = Omit<KostenInI, 'price_eu'> & { key: number; price_eu: number | null };
+	/** Een bon die nog lokaal staat: de JPEG zelf en een object-URL voor de preview. */
+	type Receipt = { blob: Blob; url: string };
 
-	interface Receipt {
-		name: string;
-		dataUrl: string;
-	}
-
-	/** Een gevalideerde onkostenregel. */
-	interface ExpenseItem {
-		boekhoudpost: string;
-		beschrijving: string;
-		prijs: number;
-	}
-
-	interface PersonalArgs {
-		v: string;
-		a: string;
-		mail: string;
-		ibanVal: string;
-		datum: string;
-		items: ExpenseItem[];
-	}
-
-	interface PdfArgs extends PersonalArgs {
-		filename: string;
-	}
-
-	type TemplateState = 'loading' | 'ok' | 'error';
-
-	/** Antwoord van POST /onkostennota (bevat het volgnummer). */
-	type CreatedNota = Awaited<ReturnType<typeof CoreOnkostenNotaAPI.postOnkostennota>>;
-
-	/** Input-event waarbij currentTarget correct getypeerd is. */
-	type InputChangeEvent = Event & { currentTarget: EventTarget & HTMLInputElement };
-
-	const TEMPLATE_URL =
-		'https://ingeniumuapublic.blob.core.windows.net/ingeniumuaimages/onkostennota/IngeniumUA-VZW_Template_2026-2027.pdf';
-
-	// EXACTE GEKALIBREERDE COÖRDINATEN
-	const PDF_COORDS = {
-		voornaam: { x: 140, y: 672 },
-		achternaam: { x: 140, y: 657 },
-		email: { x: 140, y: 642 },
-		iban: { x: 140, y: 627 },
-		datum: { x: 105, y: 599 },
-		kmVergoeding: { x: 205, y: 584 },
-		tableStartY: 512,
-		tableRowStep: 16.0,
-		colDescX: 122,
-		colPriceX: 518,
-		totalY: 264
-	} as const;
-
-	// --- State ---
-	let { data }: { data: any } = $props();
+	let { data }: { data: { billing: Partial<BillingInformation> } } = $props();
 
 	// Enkel de beginwaarden uit `data` zijn nodig, dus de "state_referenced_locally"-waarschuwing is hier ok.
 	// svelte-ignore state_referenced_locally
-	let voornaam = $state(data.billing.given_name ?? '');
-	// svelte-ignore state_referenced_locally
-	let achternaam = $state(data.billing.family_name ?? '');
-	// svelte-ignore state_referenced_locally
-	let iban = $state(data.billing.iban ?? '');
+	let billing = $state<BillingInformation>({
+		given_name: data.billing.given_name ?? '',
+		family_name: data.billing.family_name ?? '',
+		iban: data.billing.iban ?? ''
+	});
 	let datum = $state(todayLocalISO());
 
-	let nextRowId = 1;
-	let rows = $state<ExpenseRow[]>([]);
-	let receipts = $state<Receipt[]>([]);
-
-	let templatePdfBytes: ArrayBuffer | null = null;
-	let templateState: TemplateState = 'loading';
-	let templateLabel = '';
+	let nextRowKey = 0;
+	let rows = $state<Row[]>([]);
+	let receipts = $state.raw<Receipt[]>([]);
 
 	// Backend-status
 	let busy = $state(false);
 	let busyLabel = $state('');
-	let createdNota = $state<CreatedNota | null>(null);
-	let createdIdentifier = $state(''); // bv. O0012_Onkostennota_Jan_Janssens
+	let createdNota = $state.raw<OnkostenNotaWideI | null>(null);
 	let pendingUploads = $state<number[]>([]); // indexen van bonnen die nog niet geüpload zijn
 	let done = $state(false);
 
-	let total = $derived(
-		rows.reduce((sum, r) => {
-			const v = parseFloat(r.price);
-			return Number.isFinite(v) ? sum + v : sum;
-		}, 0)
-	);
-	let pagesCount = $derived(Math.max(1, Math.ceil(receipts.length / 4)));
+	/** bv. O0012_Onkostennota_Jan_Janssens */
+	const createdIdentifier = $derived(createdNota ? notaIdentifier(createdNota) : '');
+	// Na het aanmaken van de nota (of tijdens het indienen) mag het formulier niet meer wijzigen.
+	const locked = $derived(busy || createdNota !== null);
+	const total = $derived(totalOf(rows));
+	const pagesCount = $derived(Math.max(1, Math.ceil(receipts.length / RECEIPTS_PER_PAGE)));
 
-	onMount(async () => {
+	onMount(() => {
 		for (let i = 0; i < 3; i++) addExpenseRow();
-		await loadTemplate();
+		// Alvast ophalen; een fout wordt pas bij het indienen gemeld.
+		getTemplateBytes().catch((err) => console.error(err));
+		return () => receipts.forEach((r) => URL.revokeObjectURL(r.url));
 	});
 
 	function todayLocalISO(): string {
@@ -113,101 +75,28 @@
 		return `${d.getFullYear()}-${mm}-${dd}`;
 	}
 
-	function formatEuro(n: number): string {
-		return `€ ${n.toFixed(2).replace('.', ',')}`;
-	}
-
-	// --- Template laden vanaf Azure Blob Storage ---
-	async function loadTemplate(): Promise<boolean> {
-		templateState = 'loading';
-		try {
-			const res = await fetch(TEMPLATE_URL);
-			if (!res.ok) throw new Error(`HTTP ${res.status}`);
-			templatePdfBytes = await res.arrayBuffer();
-			templateLabel = 'Originele PDF-template (2026-2027) geladen.';
-			templateState = 'ok';
-			return true;
-		} catch (err) {
-			console.error('Template kon niet geladen worden:', err);
-			templateLabel = 'Template kon niet automatisch geladen worden. Selecteer rechts je originele PDF.';
-			templateState = 'error';
-			return false;
-		}
-	}
-
-	async function handleManualTemplate(event: InputChangeEvent) {
-		const file = event.currentTarget.files?.[0];
-		if (!file) return;
-		templatePdfBytes = await file.arrayBuffer();
-		templateLabel = `Originele PDF (${file.name}) ingeladen!`;
-		templateState = 'ok';
-	}
-
-	// --- INSPECTEER PDF VELDEN (handig voor coördinaten) ---
-	async function inspectPdfFields() {
-		if (!templatePdfBytes) {
-			alert('Laad eerst een PDF-template in.');
-			return;
-		}
-		const pdfDoc = await PDFDocument.load(templatePdfBytes);
-		const fields = pdfDoc.getForm().getFields();
-
-		let info = `Gevonden PDF-formuliervelden (${fields.length}):\n\n`;
-		fields.forEach((f) => {
-			info += `- Naam: "${f.getName()}" (Type: ${f.constructor.name})\n`;
-		});
-		if (fields.length === 0) {
-			info +=
-				'Geen interactieve formuliervelden gevonden. De coördinaten worden op basis van vaste posities geplaatst.';
-		}
-		alert(info);
-		console.log(fields);
-	}
-
 	// --- 2. ONKOSTENRIJEN ---
 	function addExpenseRow() {
-		rows = [...rows, { id: nextRowId++, desc: '', price: '' }];
+		rows.push({ key: nextRowKey++, description: '', price_eu: null });
 	}
 
-	function removeExpenseRow(id: number) {
-		rows = rows.filter((r) => r.id !== id);
+	function removeExpenseRow(key: number) {
+		rows = rows.filter((r) => r.key !== key);
 	}
 
 	// --- 3. BONNEN UPLOADEN ---
-	function fileToJpegDataUrl(file: File): Promise<Receipt> {
-		return new Promise((resolve, reject) => {
-			const reader = new FileReader();
-			reader.onerror = reject;
-			reader.onload = (e) => {
-				const img = new Image();
-				img.onerror = reject;
-				img.onload = () => {
-					const canvas = document.createElement('canvas');
-					canvas.width = img.width;
-					canvas.height = img.height;
-					const ctx = canvas.getContext('2d');
-					if (!ctx) {
-						reject(new Error('Canvas wordt niet ondersteund.'));
-						return;
-					}
-					ctx.fillStyle = '#FFFFFF';
-					ctx.fillRect(0, 0, canvas.width, canvas.height);
-					ctx.drawImage(img, 0, 0);
-					resolve({ name: file.name, dataUrl: canvas.toDataURL('image/jpeg', 0.9) });
-				};
-				img.src = e.target?.result as string;
-			};
-			reader.readAsDataURL(file);
-		});
+	async function fileToReceipt(file: File): Promise<Receipt> {
+		const blob = await imageToJpeg(file);
+		return { blob, url: URL.createObjectURL(blob) };
 	}
-
-	// Na het aanmaken van de nota (of tijdens het indienen) mogen de bonnen niet meer wijzigen.
-	let locked = $derived(busy || createdNota !== null);
 
 	async function addReceipts(files: File[]) {
 		try {
-			const converted = await Promise.all(files.map(fileToJpegDataUrl));
-			if (locked) return;
+			const converted = await Promise.all(files.map(fileToReceipt));
+			if (locked) {
+				converted.forEach((r) => URL.revokeObjectURL(r.url));
+				return;
+			}
 			receipts = [...receipts, ...converted];
 		} catch (err) {
 			console.error(err);
@@ -215,7 +104,7 @@
 		}
 	}
 
-	async function handleReceiptsUpload(event: InputChangeEvent) {
+	async function handleReceiptsUpload(event: Event & { currentTarget: HTMLInputElement }) {
 		const input = event.currentTarget;
 		const files = Array.from(input.files ?? []);
 		input.value = '';
@@ -226,8 +115,7 @@
 		const clipboard = event.clipboardData;
 		if (!clipboard || locked) return;
 
-		// Tekst plakken in een invoerveld moet gewoon blijven werken, ook als er
-		// daarnaast een afbeelding op het klembord staat (bv. bij kopiëren uit Excel of Word).
+		// Tekst plakken in een invoerveld moet gewoon blijven werken.
 		if (event.target instanceof HTMLInputElement && clipboard.types.includes('text/plain')) return;
 
 		const images = Array.from(clipboard.files).filter((f) => f.type.startsWith('image/'));
@@ -238,36 +126,16 @@
 	}
 
 	function removeReceipt(index: number) {
+		URL.revokeObjectURL(receipts[index].url);
 		receipts = receipts.filter((_, i) => i !== index);
-	}
-
-	// Verwijdert alle formulier-widgets (de blauwe vakjes) en het AcroForm-woordenboek,
-	// zonder pdf-lib's form.removeField() (die kan dangling referenties achterlaten).
-	function stripFormFields(pdfDoc: PDFDocument) {
-		const widget = PDFName.of('Widget');
-		for (const page of pdfDoc.getPages()) {
-			const annots = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
-			if (!annots) continue;
-			for (let i = annots.size() - 1; i >= 0; i--) {
-				const annot = annots.lookupMaybe(i, PDFDict);
-				if (annot && annot.get(PDFName.of('Subtype')) === widget) annots.remove(i);
-			}
-		}
-		pdfDoc.catalog.delete(PDFName.of('AcroForm'));
 	}
 
 	// <backend>
 	// --- 4. BACKEND ---
 	// Authenticatie (bearer token) gebeurt in CoreOnkostenNotaAPI via getAuthorizationHeaders.
 	// De API-klasse gooit strings (bv. "Failed to post onkostennota: <antwoord van de server>").
-	function describeApiError(err: unknown): string {
-		const text = typeof err === 'string' ? err : err instanceof Error ? err.message : '';
-		return text || 'Er ging iets mis. Probeer het opnieuw.';
-	}
-
 	// Zelfde controles als de backend (BillingInformationIn); de backend blijft beslissen.
 	const normalizeIban = (s: string): string => s.replace(/\s+/g, '').toUpperCase();
-	const isValidEmail = (s: string): boolean => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 
 	function isValidIban(s: string): boolean {
 		const normalized = normalizeIban(s);
@@ -281,37 +149,31 @@
 		return rem === 1;
 	}
 
-	function buildNotaPayload({ mail, datum, v, a, ibanVal, items }: PersonalArgs): OnkostenNotaWideInI {
+	/** De body van de POST, opgebouwd uit het formulier. */
+	function buildNota(): OnkostenNotaWideInI {
 		return {
-			user_email: mail,
+			user_email: auth.user!.email,
 			datum_gemaakte_kosten: `${datum}T00:00:00`,
-			billing_information: { given_name: v, family_name: a, iban: normalizeIban(ibanVal) },
-			kosten: items.map((i) => ({ description: i.beschrijving, price_eu: Number(i.prijs.toFixed(2)) }))
+			billing_information: {
+				given_name: billing.given_name.trim(),
+				family_name: billing.family_name.trim(),
+				iban: normalizeIban(billing.iban)
+			},
+			// Lege rijen vallen weg.
+			kosten: rows
+				.filter((r) => r.description.trim() || r.price_eu !== null)
+				.map((r) => ({ description: r.description.trim(), price_eu: Number((r.price_eu ?? 0).toFixed(2)) }))
 		};
 	}
 
-	// Stap 1: de gegevens. Het antwoord (OnkostenNotaWideI) bevat het toegekende volgnummer.
-	function postOnkostennota(args: PersonalArgs) {
-		return CoreOnkostenNotaAPI.postOnkostennota(null, buildNotaPayload(args), true);
-	}
-
-	function dataUrlToBlob(dataUrl: string): Blob {
-		const [header, base64] = dataUrl.split(',');
-		const mime = header.match(/:(.*?);/)?.[1] ?? 'application/octet-stream';
-		const binary = atob(base64);
-		const bytes = new Uint8Array(binary.length);
-		for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-		return new Blob([bytes], { type: mime });
-	}
-
-	// Stap 2: alle bonnen. Geeft de indexen terug die mislukt zijn, zodat enkel die opnieuw gaan.
-	async function uploadReceipts(volgnummer: number, list: Receipt[], indexes: number[]): Promise<number[]> {
+	// Geeft de indexen terug die mislukt zijn, zodat enkel die opnieuw gaan.
+	async function uploadReceipts(volgnummer: number, indexes: number[]): Promise<number[]> {
 		const results = await Promise.allSettled(
 			indexes.map((i) =>
 				CoreOnkostenNotaAPI.uploadMedia(
 					null,
 					volgnummer,
-					dataUrlToBlob(list[i].dataUrl),
+					receipts[i].blob,
 					`bon-${String(i + 1).padStart(2, '0')}.jpg`
 				)
 			)
@@ -321,88 +183,70 @@
 	// </backend>
 
 	function resetForm() {
+		receipts.forEach((r) => URL.revokeObjectURL(r.url));
+		receipts = [];
 		createdNota = null;
-		createdIdentifier = '';
 		pendingUploads = [];
 		done = false;
 		datum = todayLocalISO();
 		rows = [];
-		nextRowId = 1;
 		for (let i = 0; i < 3; i++) addExpenseRow();
-		receipts = [];
+	}
+
+	/** De eerste fout in het formulier, of null. */
+	function validate(nota: OnkostenNotaWideInI): string | null {
+		const { given_name, family_name, iban } = nota.billing_information;
+		if (!given_name || !family_name || !iban || !datum) return 'Vul alle persoonsgegevens en de datum in.';
+		if (nota.kosten.length === 0) return 'Voeg minstens één aankoop toe.';
+		if (nota.kosten.length > MAX_TABLE_ROWS) {
+			return `Er passen maximaal ${MAX_TABLE_ROWS} aankopen op de onkostennota.`;
+		}
+		if (!isValidIban(iban)) return 'Dit is geen geldig IBAN. Controleer het rekeningnummer.';
+		if (!nameSlug(given_name) || !nameSlug(family_name)) {
+			return 'Voornaam en naam moeten minstens één letter (a-z) bevatten.';
+		}
+		return null;
 	}
 
 	// --- 5. INDIENEN: eerst de gegevens, dan de bonnen, dan de PDF ---
 	async function submitAndDownloadPDF() {
 		if (busy) return;
-		if (!templatePdfBytes) {
-			const ok = await loadTemplate();
-			if (!ok) {
-				alert('De PDF-template kon niet geladen worden. Probeer het later opnieuw of kies de PDF manueel.');
-				return;
-			}
-		}
 
-		const v = voornaam.trim();
-		const a = achternaam.trim();
-		const ibanVal = iban.trim();
-
-		if (!v || !a || !ibanVal || !datum) {
-			alert('Vul alle persoonsgegevens en de datum in.');
+		// Na het aanmaken ligt de nota vast; dan enkel nog uploads en PDF.
+		const input = createdNota ? null : buildNota();
+		const problem = input && validate(input);
+		if (problem) {
+			alert(problem);
 			return;
 		}
 
-		const items: ExpenseItem[] = [];
-		rows.forEach((r) => {
-			const desc = r.desc.trim();
-			const priceVal = parseFloat(r.price);
-			if (desc || !Number.isNaN(priceVal)) {
-				items.push({
-					boekhoudpost: '',
-					beschrijving: desc,
-					prijs: Number.isNaN(priceVal) ? 0 : priceVal
-				});
-			}
-		});
-
-		if (items.length === 0) {
-			alert('Voeg minstens één aankoop toe.');
-			return;
-		}
-		if (items.length > 15) {
-			alert('Er passen maximaal 15 aankopen op de onkostennota.');
-			return;
-		}
-		if (!isValidIban(ibanVal)) {
-			alert('Dit is geen geldig IBAN. Controleer het rekeningnummer.');
-			return;
-		}
-		if (!nameSlug(v) || !nameSlug(a)) {
-			alert('Voornaam en naam moeten minstens één letter (a-z) bevatten.');
-			return;
-		}
-
-		const mail = auth.user.email;
 		busy = true;
 		try {
-			// 1. Eerst de gegevens. Pas hierna bestaat het volgnummer.
-			if (!createdNota) {
+			// Eerst de template: zonder template maken we ook geen nota aan.
+			busyLabel = 'Template laden…';
+			await getTemplateBytes();
+
+			// 1. De gegevens. Pas hierna bestaat het volgnummer.
+			if (input) {
 				busyLabel = 'Onkostennota aanmaken…';
-				const nota = await postOnkostennota({ mail, datum, v, a, ibanVal, items });
-				createdNota = nota;
-				createdIdentifier = onkostenIdentifier(nota.volgnummer, v, a);
+				createdNota = await CoreOnkostenNotaAPI.postOnkostennota(null, input, true);
 				pendingUploads = receipts.map((_, i) => i);
 			}
+			const nota = createdNota!;
 
-			// 2. Dan alle bonnen, onder dat volgnummer.
+			// 2. Alle bonnen, onder dat volgnummer.
 			if (pendingUploads.length) {
 				busyLabel = 'Bonnen uploaden…';
-				pendingUploads = await uploadReceipts(createdNota.volgnummer, receipts, pendingUploads);
+				pendingUploads = await uploadReceipts(nota.volgnummer, pendingUploads);
 			}
 
-			// 3. Ten slotte de PDF (bevat de bonnen zelf ook).
+			// 3. De PDF, van de nota zoals de backend ze bewaard heeft.
 			busyLabel = 'PDF genereren…';
-			await fillAndDownloadPdf({ v, a, mail, ibanVal, datum, items, filename: `${createdIdentifier}.pdf` });
+			const bytes = await buildOnkostenPdf(
+				nota,
+				receipts.map((r) => r.blob)
+			);
+			downloadPdf(bytes, `${notaIdentifier(nota)}.pdf`);
 			done = true;
 
 			if (pendingUploads.length) {
@@ -412,88 +256,11 @@
 			}
 		} catch (err) {
 			console.error(err);
-			alert(describeApiError(err));
+			alert(describeError(err));
 		} finally {
 			busy = false;
 			busyLabel = '';
 		}
-	}
-
-	// --- EXACTE ORIGINELE PDF INVULLEN (ongewijzigd) ---
-	async function fillAndDownloadPdf({ v, a, mail, ibanVal, datum, items, filename }: PdfArgs) {
-		if (!templatePdfBytes) throw new Error('PDF-template is niet geladen.');
-
-		const [yyyy, mm, dd] = datum.split('-');
-		const formattedDate = `${dd}/${mm}/${yyyy}`;
-		const totalAmount = items.reduce((s, i) => s + i.prijs, 0);
-
-		const pdfDoc = await PDFDocument.load(templatePdfBytes);
-		const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
-		const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-
-		// Verwijder blauwe vakjes (formuliervelden)
-		stripFormFields(pdfDoc);
-
-		const page1 = pdfDoc.getPages()[0];
-		const color = rgb(0, 0, 0);
-		const fontSize = 10;
-
-		page1.drawText(v, { x: PDF_COORDS.voornaam.x, y: PDF_COORDS.voornaam.y, size: fontSize, font: fontRegular, color });
-		page1.drawText(a, { x: PDF_COORDS.achternaam.x, y: PDF_COORDS.achternaam.y, size: fontSize, font: fontRegular, color });
-		page1.drawText(mail, { x: PDF_COORDS.email.x, y: PDF_COORDS.email.y, size: fontSize, font: fontRegular, color });
-		page1.drawText(ibanVal, { x: PDF_COORDS.iban.x, y: PDF_COORDS.iban.y, size: fontSize, font: fontRegular, color });
-
-		page1.drawText(formattedDate, { x: PDF_COORDS.datum.x, y: PDF_COORDS.datum.y, size: fontSize, font: fontRegular, color });
-		page1.drawText('0.44', { x: PDF_COORDS.kmVergoeding.x, y: PDF_COORDS.kmVergoeding.y, size: fontSize, font: fontRegular, color });
-
-		items.slice(0, 15).forEach((item, index) => {
-			const yPos = PDF_COORDS.tableStartY - index * PDF_COORDS.tableRowStep;
-			page1.drawText(item.beschrijving, { x: PDF_COORDS.colDescX, y: yPos, size: 9.5, font: fontRegular, color });
-			page1.drawText(formatEuro(item.prijs), { x: PDF_COORDS.colPriceX, y: yPos, size: 9.5, font: fontRegular, color });
-		});
-
-		page1.drawText(formatEuro(totalAmount), {
-			x: PDF_COORDS.colPriceX,
-			y: PDF_COORDS.totalY,
-			size: 10,
-			font: fontBold,
-			color
-		});
-
-		// Bonnen (max. 4 per pagina)
-		const gridBoxes = [
-			{ x: 45, y: 430, w: 235, h: 350 },
-			{ x: 315, y: 430, w: 235, h: 350 },
-			{ x: 45, y: 50, w: 235, h: 350 },
-			{ x: 315, y: 50, w: 235, h: 350 }
-		];
-
-		for (let i = 0; i < receipts.length; i++) {
-			const pageIndex = Math.floor(i / 4) + 1;
-			const targetPage =
-				pageIndex < pdfDoc.getPageCount() ? pdfDoc.getPage(pageIndex) : pdfDoc.addPage([595.28, 841.89]);
-			const slot = gridBoxes[i % 4];
-			const embeddedJpg = await pdfDoc.embedJpg(receipts[i].dataUrl);
-			const dims = embeddedJpg.scaleToFit(slot.w, slot.h);
-
-			targetPage.drawImage(embeddedJpg, {
-				x: slot.x + (slot.w - dims.width) / 2,
-				y: slot.y + (slot.h - dims.height) / 2,
-				width: dims.width,
-				height: dims.height
-			});
-		}
-
-		const pdfBytes = await pdfDoc.save({ updateFieldAppearances: false });
-		const blob = new Blob([pdfBytes as BlobPart], { type: 'application/pdf' });
-		const url = URL.createObjectURL(blob);
-		const link = document.createElement('a');
-		link.href = url;
-		link.download = filename;
-		document.body.appendChild(link);
-		link.click();
-		document.body.removeChild(link);
-		URL.revokeObjectURL(url);
 	}
 </script>
 
@@ -501,6 +268,7 @@
 	<title>Onkostennota Indienen | Ingenium UA</title>
 	<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
 </svelte:head>
+
 <svelte:window onpaste={handlePaste} />
 
 <header>
@@ -511,7 +279,7 @@
 	<main class="container">
 		<!-- Na het aanmaken van de nota is het formulier vergrendeld: nota en PDF moeten overeenkomen
 		     en opnieuw proberen mag nooit een tweede nota (volgnummer) aanmaken. -->
-		<fieldset class="lock" disabled={createdNota !== null || busy}>
+		<fieldset class="lock" disabled={locked}>
 			<!-- 1. PERSOONSGEGEVENS -->
 			<section class="card">
 				<div class="card-title"><span>1. Persoonsgegevens</span></div>
@@ -519,15 +287,15 @@
 				<div class="grid-2">
 					<div class="form-group">
 						<label for="voornaam">Voornaam *</label>
-						<input type="text" id="voornaam" placeholder="Bijv. Jan" required bind:value={voornaam} />
+						<input type="text" id="voornaam" placeholder="Bijv. Jan" required bind:value={billing.given_name} />
 					</div>
 					<div class="form-group">
 						<label for="achternaam">Naam *</label>
-						<input type="text" id="achternaam" placeholder="Bijv. Janssens" required bind:value={achternaam} />
+						<input type="text" id="achternaam" placeholder="Bijv. Janssens" required bind:value={billing.family_name} />
 					</div>
 					<div class="form-group">
 						<label for="iban">Rekeningnummer (IBAN) *</label>
-						<input type="text" id="iban" placeholder="BE00 0000 0000 0000" required bind:value={iban} />
+						<input type="text" id="iban" placeholder="BE00 0000 0000 0000" required bind:value={billing.iban} />
 					</div>
 				</div>
 			</section>
@@ -544,27 +312,27 @@
 					<input type="date" id="datum" required bind:value={datum} />
 				</div>
 
-				<p class="km-info">Vervoersonkosten worden voor 0,44 euro/km vergoed.</p>
+				<p class="km-info">Vervoersonkosten worden voor {DEFAULT_KM_VERGOEDING.replace('.', ',')} euro/km vergoed.</p>
 
 				<div>
-					{#each rows as row (row.id)}
+					{#each rows as row (row.key)}
 						<div class="expense-row">
 							<input
 								type="text"
 								placeholder="Beschrijving van aankoop"
-								bind:value={row.desc}
+								bind:value={row.description}
 							/>
 							<input
 								type="number"
 								placeholder="Prijs (€)"
 								step="0.01"
 								min="0"
-								bind:value={row.price}
+								bind:value={row.price_eu}
 							/>
 							<button
 								type="button"
 								class="btn btn-danger"
-								onclick={() => removeExpenseRow(row.id)}
+								onclick={() => removeExpenseRow(row.key)}
 								title="Verwijder rij">✕</button
 							>
 						</div>
@@ -611,7 +379,7 @@
 				<div class="receipt-preview-grid">
 					{#each receipts as rec, index (rec)}
 						<div class="receipt-thumb">
-							<img src={rec.dataUrl} alt="Bon {index + 1}" />
+							<img src={rec.url} alt="Bon {index + 1}" />
 							<button type="button" onclick={() => removeReceipt(index)} title="Verwijder bon">✕</button>
 						</div>
 					{/each}

@@ -15,10 +15,21 @@
 	import { OnkostenNotaEnum, type OnkostenNotaWideI } from '$lib/models/onkosten/onkostennota';
 	import { CoreOnkostenNotaAPI } from '$lib/core_api/onkostennota_api';
 	import {
-		BOEKHOUDPOSTEN, formatEuro, formatIban,
+		BOEKHOUDPOSTEN,
+		describeError,
+		formatEuro,
+		formatIban,
 		formatVolgnummer,
-		GEEN_BOEKHOUDPOST, isoToBE,
-		onkostenIdentifier
+		imageToJpeg,
+		isoToBE,
+		mediaName,
+		newRow,
+		rowsToKosten,
+		toRows,
+		totalOf,
+		validateRows,
+		GEEN_BOEKHOUDPOST,
+		type KostenRow
 	} from '$lib/utilities/onkosten-utils';
 	import { makePretty } from '$lib/utilities/style-utilities';
 
@@ -35,12 +46,10 @@
 	// A resubmitted nota should leave the rejected state so the admin sees it again.
 	const RESUBMIT_STATUS = OnkostenNotaEnum.in_afwachting;
 
-	// id is null for a row the member added and that has not been saved yet.
-	type Row = { key: number; id: number | null; description: string; price: number | null; boekhoudpost: number };
 	type Receipt = {
 		key: string; // stable id for the keyed {#each}
 		filename: string | null; // server filename; null for a file that has not been uploaded yet
-		file: File | null; // the new file (only when filename === null)
+		blob: Blob | null; // the new JPEG (only when filename === null)
 		state: 'loading' | 'ok' | 'error';
 		url: string | null;
 	};
@@ -51,19 +60,17 @@
 	// --- State ---
 	let saved = $state.raw<OnkostenNotaWideI | null>(null); // the nota as last returned by a PUT
 	const current = $derived(saved ?? nota);
-	const identifier = $derived(identifierOf(current));
 	// Only a rejected nota can be edited by the member.
 	const editable = $derived(current.onkostennota_status !== OnkostenNotaEnum.afgewerkt);
 
-	let rows = $state<Row[]>([]);
+	let rows = $state<KostenRow[]>([]);
 	let initialRows = '';
 	let receipts = $state.raw<Receipt[]>([]);
 	let removed = $state.raw<string[]>([]); // server filenames the member removed (deleted on save)
 	let newKeyCounter = 0;
-	let rowKeyCounter = 0; // unique keys for the kost rows, across add/remove and reloads
 	let loadToken = 0; // bumped on every (re)load so late responses of an older nota are dropped
 
-	const totalEuro = $derived(rows.reduce((sum, r) => sum + (r.price ?? 0), 0));
+	const totalEuro = $derived(totalOf(rows));
 	const receiptsLoading = $derived(receipts.some((r) => r.state === 'loading'));
 	const dirty = $derived(
 		editable &&
@@ -97,26 +104,6 @@
 	// Free the object URLs when the component goes away.
 	$effect(() => revokeMediaUrls);
 
-	function identifierOf(n: OnkostenNotaWideI): string {
-		return onkostenIdentifier(n.volgnummer, n.billing_information.given_name, n.billing_information.family_name);
-	}
-
-	function toRows(n: OnkostenNotaWideI): Row[] {
-		return (n.kosten ?? []).map((k) => ({
-			key: rowKeyCounter++,
-			id: k.id,
-			description: k.description ?? '',
-			price: Number(k.price_eu), // Decimal: may arrive as a string
-			boekhoudpost: k.boekhoudpost ?? GEEN_BOEKHOUDPOST
-		}));
-	}
-
-	function describeError(err: unknown): string {
-		if (typeof err === 'string') return err;
-		if (err instanceof Error) return err.message;
-		return 'Er ging iets mis. Probeer het opnieuw.';
-	}
-
 	/** Puts a nota into the form. Called every time the modal opens. */
 	function init(n: OnkostenNotaWideI) {
 		releaseMedia();
@@ -132,13 +119,7 @@
 	// --- Kost rows: add / remove (staged locally, applied on save) ---
 	function addRow() {
 		if (busy) return;
-		rows.push({
-			key: rowKeyCounter++,
-			id: null,
-			description: '',
-			price: null,
-			boekhoudpost: GEEN_BOEKHOUDPOST
-		});
+		rows.push(newRow());
 	}
 
 	function removeRow(key: number) {
@@ -157,38 +138,32 @@
 		receipts = [];
 	}
 
-	/** media_url_list entries may be plain filenames or objects with a `name`. */
-	function mediaName(entry: unknown): string {
-		return typeof entry === 'string' ? entry : String((entry as { name: string }).name);
-	}
-
-	async function fetchReceipt(id: string, filename: string): Promise<Receipt> {
+	async function fetchReceipt(filename: string): Promise<Receipt> {
 		try {
 			const blob = await CoreOnkostenNotaAPI.fetchMedia(null, current.volgnummer, filename);
-			return { key: `srv-${filename}`, filename, file: null, state: 'ok', url: URL.createObjectURL(blob) };
+			return { key: `srv-${filename}`, filename, blob: null, state: 'ok', url: URL.createObjectURL(blob) };
 		} catch (err) {
 			console.error(err);
-			return { key: `srv-${filename}`, filename, file: null, state: 'error', url: null };
+			return { key: `srv-${filename}`, filename, blob: null, state: 'error', url: null };
 		}
 	}
 
 	async function loadMedia(n: OnkostenNotaWideI) {
 		const token = ++loadToken;
-		const id = identifierOf(n);
 		const names = (n.media_url_list ?? []).map(mediaName);
 
 		// Put placeholders in the list first, so each finished fetch has something to replace.
 		receipts = names.map((filename) => ({
 			key: `srv-${filename}`,
 			filename,
-			file: null,
+			blob: null,
 			state: 'loading' as const,
 			url: null
 		}));
 
 		await Promise.all(
 			names.map(async (filename) => {
-				const item = await fetchReceipt(id, filename);
+				const item = await fetchReceipt(filename);
 				if (token !== loadToken) {
 					if (item.url) URL.revokeObjectURL(item.url);
 					return;
@@ -202,7 +177,7 @@
 		if (!item.filename) return;
 		const token = loadToken;
 		receipts = receipts.map((r) => (r.key === item.key ? { ...r, state: 'loading' } : r));
-		const fresh = await fetchReceipt(identifier, item.filename);
+		const fresh = await fetchReceipt(item.filename);
 		if (token !== loadToken) {
 			if (fresh.url) URL.revokeObjectURL(fresh.url);
 			return;
@@ -218,26 +193,42 @@
 		receipts = receipts.filter((r) => r.key !== item.key);
 	}
 
-	function onReceiptFiles(e: Event) {
+	async function onReceiptFiles(e: Event) {
 		const input = e.currentTarget as HTMLInputElement;
 		const files = Array.from(input.files ?? []);
 		input.value = '';
+		const token = loadToken;
 		const rejected: string[] = [];
 		const added: Receipt[] = [];
+
+		// Busy while converting, so the nota cannot be saved without these receipts.
+		busy = true;
+		busyLabel = 'Bon verwerken…';
 		for (const file of files) {
-			if (!file.type.startsWith('image/')) {
-				rejected.push(`${file.name}: enkel afbeeldingen (PNG/JPG) zijn toegestaan.`);
-			} else if (file.size > MAX_IMAGE_BYTES) {
+			if (file.size > MAX_IMAGE_BYTES) {
 				rejected.push(`${file.name}: bestand is te groot (max. 15 MB).`);
-			} else {
+				continue;
+			}
+			try {
+				const blob = await imageToJpeg(file);
 				added.push({
 					key: `new-${newKeyCounter++}`,
 					filename: null,
-					file,
+					blob,
 					state: 'ok',
-					url: URL.createObjectURL(file)
+					url: URL.createObjectURL(blob)
 				});
+			} catch (err) {
+				console.error(err);
+				rejected.push(`${file.name}: deze afbeelding kon niet gelezen worden.`);
 			}
+		}
+		busy = false;
+		busyLabel = '';
+
+		if (token !== loadToken) {
+			for (const r of added) URL.revokeObjectURL(r.url!);
+			return;
 		}
 		receipts = [...receipts, ...added];
 		problems = rejected;
@@ -245,13 +236,7 @@
 
 	// --- Validation ---
 	function validate(): string[] {
-		const out: string[] = [];
-		if (rows.length === 0) out.push('Er is minstens één aankoop nodig.');
-		rows.forEach((r, i) => {
-			const n = i + 1;
-			if (!r.description.trim()) out.push(`Aankoop ${n}: beschrijving ontbreekt.`);
-			if (r.price === null || !(r.price > 0)) out.push(`Aankoop ${n}: prijs moet groter dan 0 zijn.`);
-		});
+		const out = validateRows(rows);
 		if (receiptsLoading) out.push('De bonnen worden nog geladen.');
 		else if (receipts.some((r) => r.state === 'error')) {
 			out.push('Niet alle bonnen konden geladen worden. Laad ze eerst opnieuw of verwijder ze.');
@@ -267,13 +252,7 @@
 		return {
 			...current,
 			onkostennota_status: status,
-			kosten: rows.map((r) => ({
-				...(r.id !== null ? { id: r.id } : {}),
-				onkostennota_volgnummer: current.volgnummer,
-				description: r.description.trim(),
-				price_eu: Number((r.price ?? 0).toFixed(2)),
-				boekhoudpost: r.boekhoudpost
-			})) as OnkostenNotaWideI['kosten']
+			kosten: rowsToKosten(rows, current.volgnummer)
 		};
 	}
 
@@ -303,13 +282,13 @@
 			await CoreOnkostenNotaAPI.deleteMedia(null, current.volgnummer, filename);
 			removed = removed.filter((f) => f !== filename);
 		}
-		for (const item of receipts.filter((r) => r.file)) {
+		for (const item of receipts.filter((r) => r.blob)) {
 			busyLabel = 'Bon uploaden…';
-			await CoreOnkostenNotaAPI.uploadMedia(null, current.volgnummer, item.file!, item.filename ?? "file");
+			// Unique name, so a new receipt never replaces another one.
+			const filename = `bon-${Date.now()}-${item.key}.jpg`;
+			await CoreOnkostenNotaAPI.uploadMedia(null, current.volgnummer, item.blob!, filename);
 			// Uploaded: from now on it is a server file, so a retry does not upload it twice.
-			receipts = receipts.map((r) =>
-				r.key === item.key ? { ...r, filename: item.file!.name, file: null } : r
-			);
+			receipts = receipts.map((r) => (r.key === item.key ? { ...r, filename, blob: null } : r));
 		}
 	}
 
@@ -434,7 +413,7 @@
 						step="0.01"
 						min="0"
 						aria-label="Prijs aankoop {i + 1}"
-						bind:value={row.price}
+						bind:value={row.price_eu}
 						disabled={!editable || busy}
 					/>
 					{#if editable}
@@ -471,7 +450,7 @@
 							<a href={item.url} target="_blank" rel="noopener" title="Open in nieuw tabblad">
 								<img src={item.url} alt="Bon {i + 1}" />
 							</a>
-							{#if item.file}<span class="tag-new">Nieuw</span>{/if}
+							{#if item.blob}<span class="tag-new">Nieuw</span>{/if}
 						{:else if item.state === 'loading'}
 							<span class="muted">Laden…</span>
 						{:else}
