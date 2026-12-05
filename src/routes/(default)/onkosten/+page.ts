@@ -13,7 +13,13 @@ export async function load({ params, url }) {
 		redirect(308, '');
 	}
 	const user = getUserFromToken(accessToken);
-	if (!user.realm_access.roles.includes('onkosten')) {
+	if (
+		!(
+			user.realm_access.roles.includes('onkosten') ||
+			user.realm_access.roles.includes('staff') ||
+			user.realm_access.roles.includes('webmaster')
+		)
+	) {
 		redirect(308, '');
 	}
 
