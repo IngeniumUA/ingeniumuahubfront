@@ -201,17 +201,40 @@
 		});
 	}
 
-	async function handleReceiptsUpload(event: InputChangeEvent) {
-		const input = event.currentTarget;
-		const files = Array.from(input.files ?? []);
-		input.value = '';
+	// Na het aanmaken van de nota (of tijdens het indienen) mogen de bonnen niet meer wijzigen.
+	let locked = $derived(busy || createdNota !== null);
+
+	async function addReceipts(files: File[]) {
 		try {
 			const converted = await Promise.all(files.map(fileToJpegDataUrl));
+			if (locked) return;
 			receipts = [...receipts, ...converted];
 		} catch (err) {
 			console.error(err);
 			alert('Een van de afbeeldingen kon niet gelezen worden.');
 		}
+	}
+
+	async function handleReceiptsUpload(event: InputChangeEvent) {
+		const input = event.currentTarget;
+		const files = Array.from(input.files ?? []);
+		input.value = '';
+		await addReceipts(files);
+	}
+
+	async function handlePaste(event: ClipboardEvent) {
+		const clipboard = event.clipboardData;
+		if (!clipboard || locked) return;
+
+		// Tekst plakken in een invoerveld moet gewoon blijven werken, ook als er
+		// daarnaast een afbeelding op het klembord staat (bv. bij kopiëren uit Excel of Word).
+		if (event.target instanceof HTMLInputElement && clipboard.types.includes('text/plain')) return;
+
+		const images = Array.from(clipboard.files).filter((f) => f.type.startsWith('image/'));
+		if (!images.length) return;
+
+		event.preventDefault();
+		await addReceipts(images);
 	}
 
 	function removeReceipt(index: number) {
@@ -478,6 +501,7 @@
 	<title>Onkostennota Indienen | Ingenium UA</title>
 	<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
 </svelte:head>
+<svelte:window onpaste={handlePaste} />
 
 <header>
 	<Header whiteTheme={true} />
@@ -580,12 +604,12 @@
 					class="upload-zone"
 					onclick={() => document.getElementById('receiptInput')?.click()}
 				>
-					<strong>Klik hier om bonnen of foto's toe te voegen</strong>
+					<strong>Klik hier om bonnen of foto's toe te voegen, of plak een screenshot (Ctrl+V / ⌘V)</strong>
 					<span class="upload-sub">Ondersteunt JPG, PNG, WEBP (meerdere foto's tegelijk mogelijk)</span>
 				</button>
 
 				<div class="receipt-preview-grid">
-					{#each receipts as rec, index (rec.dataUrl)}
+					{#each receipts as rec, index (rec)}
 						<div class="receipt-thumb">
 							<img src={rec.dataUrl} alt="Bon {index + 1}" />
 							<button type="button" onclick={() => removeReceipt(index)} title="Verwijder bon">✕</button>
