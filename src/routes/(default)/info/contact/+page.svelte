@@ -67,7 +67,7 @@
             </dd>
           </dl>
         </section>
-
+        <hr class="my-6 border-gray-300" />
          <section aria-labelledby="support-contact" class="mt-6">
           <h2 id="support-contact" class="white-section-title">Support</h2>
           <p>Voor vragen of problemen met tickets en de Ingenium Cloud.</p>
