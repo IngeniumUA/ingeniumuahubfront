@@ -55,16 +55,30 @@
         </dl>
       </section>
 
-      <div class="contact-section" aria-labelledby="pr-contact">
-        <h2 id="pr-contact" class="white-section-title">Public Relations</h2>
-        <p>Voor vragen over onze social media en/of public relations.</p>
+      <div class="contact-section"> 
+        <section aria-labelledby="pr-contact">
+          <h2 id="pr-contact" class="white-section-title">Public Relations</h2>
+          <p>Voor vragen over onze social media en/of public relations.</p>
 
-        <dl>
-          <dt>Dries Van Clé & Lena Fassaert</dt>
-          <dd>
-            Mail: public.relations&#64;ingeniumua.be
-          </dd>
-        </dl>
+          <dl>
+            <dt>Dries Van Clé & Lena Fassaert</dt>
+            <dd>
+              Mail: public.relations&#64;ingeniumua.be
+            </dd>
+          </dl>
+        </section>
+        <hr class="my-6 border-gray-300" />
+        <section aria-labelledby="support-contact" class="mt-6">
+          <h2 id="support-contact" class="white-section-title">Support</h2>
+          <p>Voor vragen of problemen met tickets en de Ingenium Cloud.</p>
+
+          <dl>
+            <dt>Mauro Perea Hanskens</dt>
+            <dd>
+              Mail: webmaster&#64;ingeniumua.be
+            </dd>
+          </dl>
+        </section>
       </div>
     </div>
 
